@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -129,6 +130,7 @@ _USE_CACHE = True
 _lp_cache = {}
 _user_cache = {}
 _search_cache = {}
+_user_teams_cache = {}
 
 
 def get_cache():
@@ -151,6 +153,7 @@ def clear_all_caches():
     _lp_cache.clear()
     _user_cache.clear()
     _search_cache.clear()
+    _user_teams_cache.clear()
     cache = get_cache()
     if cache is None:
         # Даже если _USE_CACHE=False, очистим кэш на диске
@@ -581,11 +584,188 @@ def faceit_lookup(ref):
 
 # ---------------------------------------------------------------- поиск тех, кого нет на Liquipedia
 _LEET = str.maketrans("103457$@", "ioeastsa")
+_LATIN_FOLD = {
+    "þ": "th", "ð": "d", "æ": "ae", "ø": "o", "œ": "oe",
+    "ß": "ss", "ł": "l", "đ": "d", "ħ": "h", "ı": "i",
+}
+_TEAM_NOISE = {"esports", "esport", "gaming", "team", "club", "clan", "gg", "cs", "cs2"}
+
+
+def _fold_latin(s):
+    """Складывает латинскую диакритику и спецбуквы (ä→a, å→a, ó→o, þ→th, ø→o, æ→ae),
+    не ломая кириллицу."""
+    out = []
+    for ch in (s or ""):
+        low = ch.lower()
+        if low in _LATIN_FOLD:
+            out.append(_LATIN_FOLD[low])
+            continue
+        if "а" <= low <= "я" or low == "ё":
+            out.append(low)
+            continue
+        decomp = unicodedata.normalize("NFKD", low)
+        out.append("".join(c for c in decomp if not unicodedata.combining(c)))
+    return "".join(out)
 
 
 def norm_nick(s):
-    s = (s or "").lower().translate(_LEET)
+    s = _fold_latin(s).translate(_LEET)
     return re.sub(r"[^a-z0-9а-яё]", "", s)
+
+
+def _team_core(s):
+    """Ключевое имя команды без диакритики и типовых хвостов (.gg, esports, gaming, team)."""
+    folded = _fold_latin(s)
+    tokens = [t for t in re.split(r"[^a-z0-9а-яё]+", folded) if t]
+    core = [t for t in tokens if t not in _TEAM_NOISE]
+    if not core:
+        core = tokens
+    return norm_nick("".join(core))
+
+
+def _team_name_score(want_name, cand_name, cand_nick=""):
+    """Оценивает совпадение названия команды: 2 — точное/сильное, 1 — частичное, 0 — нет."""
+    want_full = norm_nick(want_name)
+    want_core = _team_core(want_name)
+    cand_fulls = [norm_nick(cand_name), norm_nick(cand_nick)]
+    cand_cores = [_team_core(cand_name), _team_core(cand_nick)]
+    if want_full and want_full in cand_fulls:
+        return 2
+    if len(want_core) >= 3 and want_core in cand_cores:
+        return 2
+    if len(want_core) >= 4:
+        for c in cand_cores:
+            if len(c) >= 4 and (want_core in c or c in want_core):
+                return 1
+    return 0
+
+
+def _team_query_variants(name):
+    """Варианты поисковой строки для команды (оригинал, ASCII без диакритики, ядро без .gg/Esports)."""
+    raw = (name or "").strip()
+    out = []
+    seen = set()
+
+    def add(q):
+        q = re.sub(r"\s+", " ", (q or "").strip())
+        low = q.lower()
+        if q and low not in seen:
+            seen.add(low)
+            out.append(q)
+
+    add(raw)
+    folded = re.sub(r"[^\w\s-]+", " ", _fold_latin(raw)).strip()
+    add(folded)
+    tokens = [t for t in re.split(r"[^a-z0-9а-яё]+", _fold_latin(raw)) if t]
+    core_tokens = [t for t in tokens if t not in _TEAM_NOISE]
+    if core_tokens and len("".join(core_tokens)) >= 3:
+        add(" ".join(core_tokens))
+    return out
+
+
+def faceit_user_teams(pid, game="cs2", limit=50):
+    """Команды игрока с вкладки «Команды» (Teams) его профиля на FACEIT.
+    Работает через публичный JSON API FACEIT (даже без ключа), с RAM и SQLite кэшем."""
+    if not pid:
+        return []
+    key = (str(pid), str(game or ""), int(limit))
+    if key in _user_teams_cache:
+        return _user_teams_cache[key]
+    params = {"userId": str(pid), "limit": str(limit)}
+    if game:
+        params["game"] = str(game)
+    payload = faceit_get(
+        "/api/teams/v3/teams?" + urllib.parse.urlencode(params),
+        cache_ttl=TTL_FACEIT_STATS,
+    )
+    teams = [t for t in (payload if isinstance(payload, list) else []) if isinstance(t, dict)]
+    if game:
+        teams = [t for t in teams if (t.get("game") or "").lower() == game.lower()]
+    teams.sort(key=lambda t: t.get("updated_at") or "", reverse=True)
+    _user_teams_cache[key] = teams
+    return teams
+
+
+def get_player_teams_payload(pid=None, nick=None):
+    """Возвращает данные игрока и список его CS2-команд с вкладки Teams на FACEIT (для UI/API)."""
+    user = None
+    if pid:
+        user = faceit_user(uuid=pid)
+    if not user and nick:
+        user = faceit_user(nick=nick)
+    if not user and not pid:
+        return None
+    real_id = (user or {}).get("id") or pid
+    real_nick = (user or {}).get("nickname") or nick or ""
+    cs2 = ((user or {}).get("games") or {}).get("cs2") or {}
+    teams_raw = faceit_user_teams(real_id, game="cs2", limit=50)
+    teams_out = []
+    for t in teams_raw:
+        tid = t.get("id")
+        if not tid:
+            continue
+        mids = t.get("members_ids") or []
+        teams_out.append({
+            "id": tid,
+            "name": t.get("name") or tid,
+            "nickname": t.get("nickname") or "",
+            "members_count": len(mids),
+            "updated_at": t.get("updated_at") or "",
+            "url": "https://www.faceit.com/ru/teams/" + urllib.parse.quote(str(tid)),
+        })
+    return {
+        "player": {
+            "id": real_id,
+            "nickname": real_nick,
+            "elo": cs2.get("faceit_elo"),
+            "level": cs2.get("skill_level"),
+            "teams_url": (
+                "https://www.faceit.com/ru/players/" + urllib.parse.quote(real_nick) + "/teams"
+                if real_nick else ""
+            ),
+        },
+        "teams": teams_out,
+    }
+
+
+def get_faceit_team_roster_payload(team_id, max_members=25):
+    """Загружает состав и Elo участников конкретной FACEIT-команды по её ID (для UI/API)."""
+    if not team_id:
+        return None
+    d = faceit_get(
+        "/api/teams/v3/teams/" + urllib.parse.quote(str(team_id)),
+        cache_ttl=TTL_FACEIT_STATS,
+    )
+    if not isinstance(d, dict):
+        return None
+    mids = list(d.get("members_ids") or [])
+    total_members = len(mids)
+    players = []
+    for mid in mids[:max_members]:
+        u = faceit_user(uuid=mid)
+        if not u:
+            continue
+        info = _info(u, "вкладка команд FACEIT: «%s»" % (d.get("name") or ""))
+        info.pop("friends", None)
+        info["name"] = u.get("nickname") or mid
+        info["verified"] = True
+        players.append(info)
+    players.sort(key=lambda p: (-(p.get("elo") or -1), (p.get("name") or "").lower()))
+    elos = [p["elo"] for p in players if isinstance(p.get("elo"), int)]
+    avg = round(sum(elos) / len(elos)) if elos else None
+    elo_base = compute_team_elo_base(players)
+    return {
+        "id": d.get("id") or team_id,
+        "name": d.get("name") or str(team_id),
+        "nickname": d.get("nickname") or "",
+        "updated_at": d.get("updated_at") or "",
+        "url": "https://www.faceit.com/ru/teams/" + urllib.parse.quote(str(d.get("id") or team_id)),
+        "total_members": total_members,
+        "truncated": total_members > max_members,
+        "avg": avg,
+        "elo_eff": round(elo_base["elo_eff"]) if elo_base["elo_eff"] is not None else None,
+        "players": players,
+    }
 
 
 def nick_similar(a, b):
@@ -600,29 +780,131 @@ def nick_similar(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def _linked(p, known):
-    """Сколько уже найденных тиммейтов связано с этим аккаунтом дружбой на FACEIT."""
+def _linked(p, known, shared_member_ids=None):
+    """Сколько уже найденных тиммейтов связано с этим аккаунтом дружбой или общей FACEIT-командой."""
     pid, friends = p.get("id"), set(p.get("friends") or [])
-    return sum(1 for k in known if pid in k["friends"] or k["faceit_id"] in friends)
+    cnt = sum(1 for k in known if pid in k["friends"] or k["faceit_id"] in friends)
+    if not cnt and shared_member_ids and pid in shared_member_ids:
+        cnt = 1
+    return cnt
+
+
+def _collect_player_teams_index(team_name, players, max_team_size=25):
+    """Проверяет вкладку «Команды» (Teams) на FACEIT у найденных игроков (вкл. неподтверждённых)."""
+    player_team_ids = {}   # pid -> set[tid]
+    teams_by_id = {}       # tid -> team dict
+    team_hits = {}         # tid -> set[pid]
+    for p in players:
+        pid = p.get("faceit_id")
+        if not pid or pid in player_team_ids:
+            continue
+        tids = set()
+        for t in faceit_user_teams(pid, game="cs2", limit=50):
+            tid = t.get("id")
+            mids = t.get("members_ids") or []
+            if not tid or not mids or len(mids) > max_team_size:
+                continue
+            tids.add(tid)
+            teams_by_id[tid] = t
+            team_hits.setdefault(tid, set()).add(pid)
+        player_team_ids[pid] = tids
+
+    name_matched = [
+        tid for tid, t in teams_by_id.items()
+        if _team_name_score(team_name, t.get("name"), t.get("nickname")) >= 2
+    ]
+    name_matched.sort(
+        key=lambda tid: (len(team_hits.get(tid, ())), teams_by_id[tid].get("updated_at") or ""),
+        reverse=True,
+    )
+    name_matched_set = set(name_matched)
+    shared = [tid for tid, hits in team_hits.items() if len(hits) >= 2]
+    shared.sort(
+        key=lambda tid: (
+            tid in name_matched_set,
+            len(team_hits.get(tid, ())),
+            teams_by_id[tid].get("updated_at") or "",
+        ),
+        reverse=True,
+    )
+    return player_team_ids, teams_by_id, team_hits, name_matched, shared
+
+
+def _record_matched_faceit_team(team, ft):
+    if not ft or not ft.get("id") or team.get("faceit_team"):
+        return
+    cur = team.get("matched_faceit_team")
+    new_score = _team_name_score(team["name"], ft.get("name"), ft.get("nickname"))
+    if cur:
+        cur_score = _team_name_score(team["name"], cur.get("name"), cur.get("nickname") or "")
+        if new_score < cur_score:
+            return
+        if new_score == cur_score and (ft.get("updated_at") or "") <= (cur.get("updated_at") or ""):
+            return
+    team["matched_faceit_team"] = {
+        "id": ft["id"],
+        "name": ft.get("name") or ft["id"],
+        "nickname": ft.get("nickname") or "",
+        "members": len(ft.get("members_ids") or []),
+        "updated_at": ft.get("updated_at") or "",
+    }
 
 
 def resolve_missing(team, log):
-    """Ищем на FACEIT игроков без профиля. Засчитываем только тех, кто связан с командой."""
+    """Ищем на FACEIT игроков без профиля. Засчитываем только тех, кто связан с командой
+    (через вкладку команд FACEIT, общую команду или дружбу с тиммейтами)."""
     missing = [p for p in team["players"] if not counted(p) and not p.get("bench")]
     if not missing:
         return
     known = [p for p in team["players"] if p.get("faceit_id") and counted(p)]
-
-    # Уже найденные, но не подтверждённые аккаунты: подтверждаем, если они дружат с тиммейтами.
-    # Если подтверждённых тиммейтов нет совсем — засчитываем тех, кто дружит друг с другом.
     pending = [p for p in missing if p.get("faceit_id")]
+
+    # Индексируем вкладку «Команды» (Teams) на FACEIT у уже найденных игроков (подтверждённых и кандидатов)
+    check_players = known + pending
+    player_team_ids, teams_by_id, team_hits, name_matched, shared = (
+        _collect_player_teams_index(team["name"], check_players)
+        if check_players else ({}, {}, {}, [], [])
+    )
+    if name_matched:
+        _record_matched_faceit_team(team, teams_by_id[name_matched[0]])
+    elif shared:
+        _record_matched_faceit_team(team, teams_by_id[shared[0]])
+
+    # Подтверждаем уже найденные, но неподтверждённые аккаунты:
+    # 1) во вкладке Teams есть команда с названием команды турнира (напр. ballik → Vasteras Esport),
+    # 2) общая CS2-команда на FACEIT с тиммейтом,
+    # 3) дружба с тиммейтами на FACEIT.
     as_user = lambda p: {"id": p["faceit_id"], "friends": p.get("friends") or set()}
     for p in pending:
+        pid = p["faceit_id"]
+        ptids = player_team_ids.get(pid, set())
         others = known if known else [q for q in pending if q is not p]
+        other_ids = {q["faceit_id"] for q in others if q.get("faceit_id")}
+
+        matched_tid = next((tid for tid in name_matched if tid in ptids), None)
+        if matched_tid:
+            ft = teams_by_id[matched_tid]
+            p["verified"] = True
+            p["how"] = "вкладка команд FACEIT: «%s»" % (ft.get("name") or "")
+            _record_matched_faceit_team(team, ft)
+            continue
+
+        shared_tid = next(
+            (tid for tid in shared if tid in ptids and (team_hits.get(tid, set()) & other_ids)),
+            None,
+        )
+        if shared_tid:
+            ft = teams_by_id[shared_tid]
+            p["verified"] = True
+            p["how"] = "общая FACEIT-команда «%s»" % (ft.get("name") or "")
+            _record_matched_faceit_team(team, ft)
+            continue
+
         if _linked(as_user(p), others):
             p["verified"] = True
             how = re.sub(r",\s*(связь с командой не подтверждена|команда не совпала)", "", p.get("how") or "")
             p["how"] = how + ", связан с тиммейтами"
+
     known = [p for p in team["players"] if p.get("faceit_id") and counted(p)]
     missing = [p for p in team["players"] if not counted(p) and not p.get("bench")]
     if not missing:
@@ -630,8 +912,35 @@ def resolve_missing(team, log):
     used = {p["faceit_id"] for p in known}
     log("FACEIT: ищу без Liquipedia в «%s»: %s" % (team["name"], ", ".join(p["name"] for p in missing)))
 
-    # Кандидаты: друзья нескольких тиммейтов сразу (самые надёжные) + состав FACEIT-команды
-    pool = []
+    # 1) Составы FACEIT-команд с вкладки Teams игроков (самый точный источник для тиммейтов с другим ником)
+    player_team_pool = []   # [(member_id, team_display_name)]
+    seen_pt = set()
+    relevant_tids = list(dict.fromkeys(name_matched + shared))
+    for tid in relevant_tids:
+        ft = teams_by_id[tid]
+        ft_name = ft.get("name") or ""
+        for mid in ft.get("members_ids") or []:
+            if mid and mid not in used and mid not in seen_pt:
+                seen_pt.add(mid)
+                player_team_pool.append((mid, ft_name))
+
+    # Множество всех участников небольших команд подтверждённых тиммейтов (для проверки связи)
+    known_team_members = set()
+    known_small_team_pool = []
+    for k in known:
+        for tid in player_team_ids.get(k["faceit_id"], set()):
+            ft = teams_by_id.get(tid)
+            if not ft:
+                continue
+            mids = ft.get("members_ids") or []
+            known_team_members.update(mids)
+            if len(mids) <= 12:
+                for mid in mids:
+                    if mid and mid not in used and mid not in seen_pt:
+                        known_small_team_pool.append(mid)
+
+    # 2) Друзья нескольких тиммейтов сразу + участники небольших команд подтверждённых игроков
+    friend_pool = []
     if known:
         counts = {}
         for k in known:
@@ -640,37 +949,80 @@ def resolve_missing(team, log):
         need = 2 if len(known) >= 2 else 1
         common = sorted((f for f, c in counts.items() if c >= need and f not in used),
                         key=lambda f: -counts[f])[:40]
-        pool.extend(common)
-    found_teams = faceit_get(
-        "/api/searcher/v1/teams?" + urllib.parse.urlencode({"query": team["name"], "limit": "10"}),
-        cache_ttl=TTL_FACEIT_STATS,
-    )
-    for t in found_teams if isinstance(found_teams, list) else []:
-        if t.get("game") == "cs2" and norm_nick(t.get("name")) == norm_nick(team["name"]):
-            pool.extend(m["id"] for m in t.get("members") or [] if m.get("id") not in used)
-    pool = list(dict.fromkeys(pool))
+        friend_pool.extend(common)
+    friend_pool.extend(known_small_team_pool)
+    friend_pool = list(dict.fromkeys(friend_pool))
+
+    # 3) Глобальный поиск FACEIT-команды по названию (с фоллбеком без диакритики и суффиксов .gg/Esports)
+    global_team_pool = []
+    seen_gt = set()
+    if not player_team_pool:
+        for q in _team_query_variants(team["name"]):
+            found_teams = faceit_get(
+                "/api/searcher/v1/teams?" + urllib.parse.urlencode({"query": q, "limit": "10"}),
+                cache_ttl=TTL_FACEIT_STATS,
+            )
+            matched_here = False
+            for t in found_teams if isinstance(found_teams, list) else []:
+                mems = t.get("members") or []
+                if t.get("game") == "cs2" and len(mems) <= 25 and _team_name_score(
+                    team["name"], t.get("name"), t.get("nickname")
+                ) >= 2:
+                    matched_here = True
+                    tname = t.get("name") or ""
+                    for m in mems:
+                        mid = m.get("id")
+                        if mid and mid not in used and mid not in seen_gt:
+                            seen_gt.add(mid)
+                            global_team_pool.append((mid, tname))
+            if matched_here:
+                break
 
     for p in missing:
         best, best_score, how = None, 0.0, ""
-        # 1) Точный ник на FACEIT (как ваш поиск)
+        # 1) Участники подтверждённых/совпадающих FACEIT-команд со вкладки Teams
+        for fid, ft_name in player_team_pool:
+            c = faceit_user(uuid=fid)
+            if not c or c.get("id") in used:
+                continue
+            s = nick_similar(p["name"], c.get("nickname"))
+            if s >= 0.65 and 1.5 + s > best_score:
+                best, best_score, how = c, 1.5 + s, "вкладка команд FACEIT: «%s»" % ft_name
+        # 2) Точный ник на FACEIT
         exact = faceit_user(nick=p["name"])
         if exact and exact.get("id") not in used:
-            if known and _linked(exact, known):
-                best, best_score, how = exact, 2.0, "по нику, связан с тиммейтами"
-            else:
+            if known and _linked(exact, known, known_team_members):
+                if 2.0 > best_score:
+                    best, best_score, how = exact, 2.0, "по нику, связан с тиммейтами"
+            elif best_score < 0.5:
                 best, best_score, how = exact, 0.5, "по нику, связь с командой не подтверждена"
-        # 2) Настоящий поиск по нику (с ключом FACEIT): засчитываем, только если связан с тиммейтами
+        # 3) Настоящий поиск по нику (с ключом FACEIT): засчитываем, только если связан с тиммейтами
         if best_score < 2.0 and known and faceit_key():
-            for sid in faceit_search_ids(p["name"]):
-                if sid in used:
+            search_names = list(dict.fromkeys([p["name"], _fold_latin(p["name"])]))
+            for sname in search_names:
+                if not sname:
                     continue
-                c = faceit_user(uuid=sid)
-                if c and nick_similar(p["name"], c.get("nickname")) >= 0.6 and _linked(c, known):
-                    best, best_score, how = c, 2.0, "поиск FACEIT по нику, связан с тиммейтами"
+                for sid in faceit_search_ids(sname):
+                    if sid in used:
+                        continue
+                    c = faceit_user(uuid=sid)
+                    if c and nick_similar(p["name"], c.get("nickname")) >= 0.6 and _linked(
+                        c, known, known_team_members
+                    ):
+                        best, best_score, how = c, 2.0, "поиск FACEIT по нику, связан с тиммейтами"
+                        break
+                if best_score >= 2.0:
                     break
-        # 3) Похожий ник среди друзей тиммейтов и FACEIT-команды
+        # 4) Похожий ник в FACEIT-команде по названию и среди друзей/команд тиммейтов
         if best_score < 2.0:
-            for fid in pool:
+            for fid, ft_name in global_team_pool:
+                c = faceit_user(uuid=fid)
+                if not c or c.get("id") in used:
+                    continue
+                s = nick_similar(p["name"], c.get("nickname"))
+                if s >= 0.75 and 1.2 + s > best_score:
+                    best, best_score, how = c, 1.2 + s, "FACEIT-команда «%s»" % ft_name
+            for fid in friend_pool:
                 c = faceit_user(uuid=fid)
                 if not c or c.get("id") in used:
                     continue
@@ -682,32 +1034,36 @@ def resolve_missing(team, log):
             info["verified"] = best_score >= 1.0
             p.update(info)
             p.pop("why", None)
-            used.add(info["faceit_id"])
             if info["verified"]:
+                used.add(info["faceit_id"])
                 known.append(info)
 
 
 # ---------------------------------------------------------------- команда без ников: состав с FACEIT
 def faceit_team_search(name):
-    """Команды CS2 на FACEIT с этим названием (через троттлер/ретраи faceit_get и кэш)."""
-    payload = faceit_get(
-        "/api/searcher/v1/teams?" + urllib.parse.urlencode({"query": name, "limit": "20"}),
-        cache_ttl=TTL_FACEIT_STATS,
-    )
-    found = payload if isinstance(payload, list) else []
-    want = norm_nick(name)
+    """Команды CS2 на FACEIT с этим названием (через троттлер/ретраи faceit_get и кэш).
+    Если в названии есть диакритика (Västerås, Þór) или суффикс (.gg, Esports), пробует фоллбек."""
     out = []
-    for t in found:
-        if t.get("game") != "cs2" or len(t.get("members") or []) < 4:
-            continue  # команды из 1–3 человек — чаще всего случайные «однофамильцы»
-        names = [norm_nick(t.get("name")), norm_nick(t.get("nickname"))]
-        if want in names:
-            score = 2
-        elif any(len(n) >= 3 and (want in n or n in want) for n in names if n):
-            score = 1
-        else:
-            continue
-        out.append((score, len(t.get("members") or []), t))
+    seen_ids = set()
+    for q in _team_query_variants(name):
+        payload = faceit_get(
+            "/api/searcher/v1/teams?" + urllib.parse.urlencode({"query": q, "limit": "20"}),
+            cache_ttl=TTL_FACEIT_STATS,
+        )
+        found = payload if isinstance(payload, list) else []
+        for t in found:
+            tid = t.get("id")
+            if not tid or tid in seen_ids:
+                continue
+            if t.get("game") != "cs2" or len(t.get("members") or []) < 4:
+                continue  # команды из 1–3 человек — чаще всего случайные «однофамильцы»
+            score = _team_name_score(name, t.get("name"), t.get("nickname"))
+            if score <= 0:
+                continue
+            seen_ids.add(tid)
+            out.append((score, len(t.get("members") or []), t))
+        if any(s >= 2 for s, _, _ in out):
+            break
     out.sort(key=lambda x: (-x[0], -x[1]))
     return [t for _, _, t in out]
 
@@ -727,7 +1083,7 @@ def faceit_team_fill(team, log):
             cache_ttl=TTL_FACEIT_STATS,
         )
         if isinstance(d, dict):
-            exact = norm_nick(team["name"]) in (norm_nick(d.get("name")), norm_nick(d.get("nickname")))
+            exact = _team_name_score(team["name"], d.get("name"), d.get("nickname")) >= 2
             detailed.append((exact, d.get("updated_at") or "", d))
     if not detailed:
         team["note"] = "FACEIT не отдал состав команды"
@@ -874,6 +1230,7 @@ def run_tournament(url, log=print, enrich=True, use_cache=True):
         _lp_cache.clear()
         _user_cache.clear()
         _search_cache.clear()
+        _user_teams_cache.clear()
     try:
         url = url.strip()
         if url.lower() == "demo":
@@ -949,11 +1306,18 @@ def lookup_teams(teams, title, source, log, enrich=True):
                 else:
                     p["why"] = "FACEIT не отдал профиль"
     for t in teams:
-        # Повторяем, пока находятся новые: каждый найденный приносит своих друзей в поиск
-        for _ in range(3):
-            before = sum(1 for p in t["players"] if counted(p))
+        # Повторяем, пока находятся новые профили или подтверждения (друзья + вкладка команд FACEIT)
+        for _ in range(4):
+            before = (
+                sum(1 for p in t["players"] if counted(p)),
+                sum(1 for p in t["players"] if p.get("faceit_id") and not p.get("bench")),
+            )
             resolve_missing(t, log)
-            if sum(1 for p in t["players"] if counted(p)) == before:
+            after = (
+                sum(1 for p in t["players"] if counted(p)),
+                sum(1 for p in t["players"] if p.get("faceit_id") and not p.get("bench")),
+            )
+            if after == before:
                 break
     for t in teams:
         for p in t["players"]:
@@ -1214,6 +1578,12 @@ button,.btn{padding:9px 15px;border:0;border-radius:8px;background:var(--acc);co
 button:hover,.btn:hover{opacity:.92}
 .ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
 .btn-sm{padding:4px 9px;font-size:12px;border-radius:6px}
+.btn-xs{padding:1px 6px;font-size:11px;border-radius:5px;font-weight:500;margin-left:5px}
+.pt-row td{padding:0 0 8px 0!important;border-bottom:1px solid var(--line)}
+.pt-box{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-top:4px;font-size:12px}
+.pt-item{padding:6px 0;border-top:1px solid var(--line)}
+.pt-item:first-of-type{border-top:0}
+.pt-roster{margin-top:6px;padding:6px 8px;background:var(--card);border:1px solid var(--line);border-radius:6px}
 .btn-ok{background:#188038}.btn-loss{background:#c5221f}.btn-void{background:#5f6368}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
 .two-col{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:14px}
@@ -1288,6 +1658,17 @@ def form_html(value="", key_msg=""):
         '<label><input type="checkbox" name="enrich" value="1" checked> Карты и свежесть FACEIT</label>'
         if has_key else ""
     )
+    player_teams_box = (
+        '<details class="mut" style="margin:0 0 12px">'
+        '<summary>Проверить команды игрока на FACEIT (вкладка Teams по нику)</summary>'
+        '<div class="inline-form" style="margin:6px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+        '<input type="text" id="pt-manual-nick" style="flex:1;min-width:200px" '
+        'placeholder="Ник на FACEIT (например: ballik)" onkeydown="if(event.key===\'Enter\'){event.preventDefault();lookupManualPlayerTeams();}">'
+        '<button type="button" class="btn-sm" onclick="lookupManualPlayerTeams()">Показать команды</button>'
+        '</div>'
+        '<div id="pt-manual-out"></div>'
+        '</details>'
+    )
     return (
         '<h1>FACEIT Elo участников турнира CS2</h1>'
         '<div class="mut">Вставьте ссылку на турнир с Liquipedia или HLTV — или список команд текстом, '
@@ -1300,7 +1681,7 @@ def form_html(value="", key_msg=""):
         '<button>Проверить</button>'
         '<div class="check-row small mut">%s<label><input type="checkbox" name="nocache" value="1"> Без кэша</label></div>'
         '</div></form>' % (html.escape(value), enrich_chk)
-    ) + key_html(key_msg)
+    ) + key_html(key_msg) + player_teams_box
 
 
 def result_html(res):
@@ -1330,14 +1711,25 @@ def result_html(res):
                         p["how"] + ("" if counted(p) else " — в среднее не входит")))
                 elo = ("%d" if counted(p) or p.get("bench") else "~%d") % p["elo"]
                 badge_html = (" " + " ".join(badges)) if badges else ""
-                cells.append('<tr%s><td><a href="%s" target="_blank">%s</a>%s%s%s</td><td class=n>%s%s</td></tr>' % (
-                    ' class="miss"' if p.get("bench") else "", e(link), e(p["name"]), alt, badge_html, tag, elo, lvl))
+                pid = p.get("faceit_id") or ""
+                teams_btn = ""
+                pt_row = ""
+                if pid or nick:
+                    teams_btn = (
+                        '<button type="button" class="ghost btn-xs" title="Показать команды игрока с вкладки Teams на FACEIT" '
+                        'data-pid="%s" data-nick="%s" onclick="togglePlayerTeams(this)">Команды</button>'
+                        % (e(pid, quote=True), e(nick, quote=True))
+                    )
+                    pt_row = '<tr class="pt-row" style="display:none"><td colspan=2></td></tr>'
+                cells.append('<tr%s><td><a href="%s" target="_blank">%s</a>%s%s%s%s</td><td class=n>%s%s</td></tr>%s' % (
+                    ' class="miss"' if p.get("bench") else "", e(link), e(p["name"]), alt, teams_btn, badge_html, tag, elo, lvl, pt_row))
             else:
                 why = (' <span class="mut" title="%s">ⓘ</span>' % e(p["why"])) if p.get("why") else ""
                 cells.append('<tr class="miss"><td>%s</td><td class=n>не найден%s</td></tr>' % (e(p["name"]), why))
 
         src = ""
         ft = t.get("faceit_team")
+        mft = t.get("matched_faceit_team")
         if ft:
             tlink = lambda x: '<a href="https://www.faceit.com/ru/teams/%s" target="_blank">%s</a>' % (e(x["id"]), e(x["name"]))
             core = ft.get("core")
@@ -1353,6 +1745,10 @@ def result_html(res):
             if ft["alts"]:
                 src += "; ещё с таким названием: " + ", ".join(
                     "%s (%d)" % (tlink(a), a["n"]) for a in ft["alts"])
+        elif mft:
+            src = ('FACEIT-команда (через вкладку команд): '
+                   '<a href="https://www.faceit.com/ru/teams/%s" target="_blank">%s ↗</a> (%d игр.)'
+                   % (e(mft["id"]), e(mft["name"]), mft.get("members") or 0))
         elif t.get("note"):
             src = e(t["note"])
         if src:
@@ -2035,6 +2431,135 @@ async function settleEntry(id, outcome) {
   if (r.ok) loadJournal();
 }
 
+const FACEIT_TEAM_ROSTERS = {};
+
+function renderPlayerTeamsBox(data) {
+  const pl = data.player || {};
+  const teams = data.teams || [];
+  const pNick = pl.nickname || "";
+  const teamsLink = pl.teams_url
+    ? ' · <a href="' + esc(pl.teams_url) + '" target="_blank" style="color:var(--acc)">Вкладка Teams на FACEIT ↗</a>'
+    : "";
+  let head = '<div class="row" style="justify-content:space-between;margin-bottom:4px">' +
+    '<span><b>Команды ' + esc(pNick || "игрока") + '</b>' + (pl.elo ? ' <span class="mut">(' + pl.elo + ' Elo)</span>' : '') + teamsLink + '</span>' +
+    '</div>';
+  if (!teams.length) {
+    return '<div class="pt-box">' + head + '<div class="mut">На FACEIT нет CS2-команд у этого игрока.</div></div>';
+  }
+  const items = teams.map(t => {
+    const dt = t.updated_at ? String(t.updated_at).slice(0, 10) : "";
+    const tag = t.nickname && t.nickname.toLowerCase() !== (t.name || "").toLowerCase()
+      ? ' <span class="mut">[' + esc(t.nickname) + ']</span>' : '';
+    return '<div class="pt-item">' +
+      '<div class="row" style="justify-content:space-between;gap:6px">' +
+        '<div><a href="' + esc(t.url) + '" target="_blank" style="color:var(--fg);font-weight:600">' + esc(t.name) + ' ↗</a>' + tag +
+        ' <span class="mut">· ' + (t.members_count || 0) + ' игр.' + (dt ? ' · обн. ' + esc(dt) : '') + '</span></div>' +
+        '<button type="button" class="ghost btn-xs" data-tid="' + esc(t.id) + '" onclick="loadTeamRoster(this)">Состав и Elo</button>' +
+      '</div>' +
+      '<div class="pt-roster-slot"></div>' +
+    '</div>';
+  }).join("");
+  return '<div class="pt-box">' + head + items + '</div>';
+}
+
+async function fetchAndRenderPlayerTeams(container, pid, nick) {
+  container.innerHTML = '<div class="pt-box mut">Загружаю вкладку команд с FACEIT…</div>';
+  const params = new URLSearchParams();
+  if (pid) params.set("id", pid);
+  if (nick) params.set("nick", nick);
+  try {
+    const r = await fetch("/api/player/teams?" + params.toString());
+    const d = await r.json();
+    if (!r.ok) {
+      container.innerHTML = '<div class="pt-box" style="color:var(--errfg)">' + esc(d.error || "Не удалось загрузить команды") + '</div>';
+      return;
+    }
+    container.innerHTML = renderPlayerTeamsBox(d);
+  } catch (e) {
+    container.innerHTML = '<div class="pt-box" style="color:var(--errfg)">Ошибка сети: ' + esc(e) + '</div>';
+  }
+}
+
+async function togglePlayerTeams(btn) {
+  const tr = btn.closest("tr");
+  const ptRow = tr ? tr.nextElementSibling : null;
+  if (!ptRow || !ptRow.classList.contains("pt-row")) return;
+  if (ptRow.style.display !== "none") {
+    ptRow.style.display = "none";
+    return;
+  }
+  ptRow.style.display = "";
+  const cell = ptRow.querySelector("td");
+  if (ptRow.dataset.loaded === "1") return;
+  ptRow.dataset.loaded = "1";
+  await fetchAndRenderPlayerTeams(cell, btn.dataset.pid || "", btn.dataset.nick || "");
+}
+
+async function lookupManualPlayerTeams() {
+  const inp = document.getElementById("pt-manual-nick");
+  const out = document.getElementById("pt-manual-out");
+  if (!inp || !out) return;
+  const nick = inp.value.trim();
+  if (!nick) { out.innerHTML = '<div class="small mut">Введите ник игрока на FACEIT.</div>'; return; }
+  await fetchAndRenderPlayerTeams(out, "", nick);
+}
+
+async function loadTeamRoster(btn) {
+  const tid = btn.dataset.tid || "";
+  const item = btn.closest(".pt-item");
+  const slot = item ? item.querySelector(".pt-roster-slot") : null;
+  if (!tid || !slot) return;
+  if (slot.dataset.open === "1") {
+    slot.innerHTML = "";
+    slot.dataset.open = "0";
+    return;
+  }
+  slot.dataset.open = "1";
+  slot.innerHTML = '<div class="pt-roster mut">Загружаю состав и Elo…</div>';
+  try {
+    let d = FACEIT_TEAM_ROSTERS[tid];
+    if (!d) {
+      const r = await fetch("/api/team/roster?id=" + encodeURIComponent(tid));
+      d = await r.json();
+      if (!r.ok) {
+        slot.innerHTML = '<div class="pt-roster" style="color:var(--errfg)">' + esc(d.error || "Не удалось загрузить состав") + '</div>';
+        return;
+      }
+      FACEIT_TEAM_ROSTERS[tid] = d;
+    }
+    const avgTxt = d.avg ? ("сред. " + d.avg + (d.elo_eff ? " · эфф. " + d.elo_eff : "")) : "Elo н/д";
+    const rows = (d.players || []).map(p => {
+      const pUrl = "https://www.faceit.com/ru/players/" + encodeURIComponent(p.faceit_nick || p.name || "");
+      const eloStr = typeof p.elo === "number" ? String(p.elo) : "?";
+      const lvlStr = p.level ? '<span class="lvl">' + p.level + '</span>' : '';
+      return '<div class="row" style="justify-content:space-between;padding:2px 0">' +
+        '<a href="' + esc(pUrl) + '" target="_blank">' + esc(p.name) + '</a>' +
+        '<span class="n">' + eloStr + lvlStr + '</span></div>';
+    }).join("");
+    const trunc = d.truncated ? '<div class="mut" style="margin-top:4px">Показаны первые ' + d.players.length + ' из ' + d.total_members + ' участников.</div>' : '';
+    slot.innerHTML = '<div class="pt-roster">' +
+      '<div class="row" style="justify-content:space-between;margin-bottom:4px">' +
+        '<b>' + esc(avgTxt) + '</b>' +
+        '<span class="row" style="gap:4px">' +
+          '<button type="button" class="ghost btn-xs" data-tid="' + esc(tid) + '" onclick="pickFaceitTeamToAnalyze(this,\'a\')">→ A</button>' +
+          '<button type="button" class="ghost btn-xs" data-tid="' + esc(tid) + '" onclick="pickFaceitTeamToAnalyze(this,\'b\')">→ B</button>' +
+        '</span>' +
+      '</div>' +
+      (rows || '<div class="mut">Игроки не найдены.</div>') + trunc +
+    '</div>';
+  } catch (e) {
+    slot.innerHTML = '<div class="pt-roster" style="color:var(--errfg)">Ошибка сети: ' + esc(e) + '</div>';
+  }
+}
+
+function pickFaceitTeamToAnalyze(btn, side) {
+  const tid = btn.dataset.tid || "";
+  const teamObj = FACEIT_TEAM_ROSTERS[tid];
+  if (!teamObj) return;
+  fillAnalyzeSide(side, teamObj);
+  switchTab("analyze");
+}
+
 async function clearCache() {
   const r = await fetch("/api/cache/clear", {method: "POST"});
   const d = await r.json();
@@ -2164,6 +2689,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/cache/stats":
             c = get_cache()
             return self.send_json(c.stats() if c is not None else {"backend": "disabled"})
+        if path == "/api/player/teams":
+            pid = (qs.get("id") or [""])[0].strip()
+            nick = (qs.get("nick") or [""])[0].strip()
+            if not pid and not nick:
+                return self.send_json({"error": "Укажите id или nick игрока"}, code=400)
+            data = get_player_teams_payload(pid=pid or None, nick=nick or None)
+            if not data:
+                return self.send_json({"error": "Игрок на FACEIT не найден"}, code=404)
+            return self.send_json(data)
+        if path == "/api/team/roster":
+            tid = (qs.get("id") or [""])[0].strip()
+            if not tid:
+                return self.send_json({"error": "Укажите id команды"}, code=400)
+            data = get_faceit_team_roster_payload(tid)
+            if not data:
+                return self.send_json({"error": "Команда на FACEIT не найдена"}, code=404)
+            return self.send_json(data)
 
         # HTML-страницы
         if path == "/job":

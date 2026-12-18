@@ -520,6 +520,320 @@ class TestWebServerIntegration(unittest.TestCase):
         self.assertEqual(res2["recommendation"]["verdict"], "SKIP")
         self.assertTrue(any("FACEIT" in f for f in res2["skeptic"]["red_flags"]))
 
+    def test_player_teams_and_team_roster_endpoints_and_ui(self):
+        fake_users = {
+            "u-ballik": {
+                "id": "u-ballik",
+                "nickname": "ballik",
+                "games": {"cs2": {"faceit_elo": 3398, "skill_level": 10}},
+                "friends": [],
+            },
+            "u-gabzz": {
+                "id": "u-gabzz",
+                "nickname": "Gabzzzs",
+                "games": {"cs2": {"faceit_elo": 2806, "skill_level": 10}},
+                "friends": [],
+            },
+            "u-rogue": {
+                "id": "u-rogue",
+                "nickname": "rogue7400",
+                "games": {"cs2": {"faceit_elo": 3097, "skill_level": 10}},
+                "friends": [],
+            },
+        }
+        fake_team = {
+            "id": "t-vasteras",
+            "name": "Vasteras Esport",
+            "nickname": "VEF2",
+            "game": "cs2",
+            "members_ids": ["u-ballik", "u-gabzz", "u-rogue"],
+            "updated_at": "2026-12-06T13:23:11.566Z",
+        }
+
+        def fake_faceit_get(path, cache_ttl=None):
+            if path.startswith("/api/users/v1/nicknames/ballik"):
+                return fake_users["u-ballik"]
+            if path.startswith("/api/users/v1/users/"):
+                uid = path.split("/")[-1]
+                return fake_users.get(uid)
+            if path.startswith("/api/teams/v3/teams?"):
+                if "userId=u-ballik" in path:
+                    return [fake_team]
+                return []
+            if path == "/api/teams/v3/teams/t-vasteras":
+                return fake_team
+            return None
+
+        with mock.patch.object(elo_app, "faceit_get", side_effect=fake_faceit_get):
+            # 400 при пустых параметрах
+            code400, _, _ = _dispatch_http("GET", "/api/player/teams")
+            self.assertEqual(code400, 400)
+            code400r, _, _ = _dispatch_http("GET", "/api/team/roster")
+            self.assertEqual(code400r, 400)
+
+            # 404 для несуществующего игрока и команды
+            code404, _, _ = _dispatch_http("GET", "/api/player/teams?nick=unknown_xyz")
+            self.assertEqual(code404, 404)
+            code404r, _, _ = _dispatch_http("GET", "/api/team/roster?id=missing-team")
+            self.assertEqual(code404r, 404)
+
+            # 200 /api/player/teams по нику
+            code, raw, _ = _dispatch_http("GET", "/api/player/teams?nick=ballik")
+            self.assertEqual(code, 200)
+            pt = json.loads(raw)
+            self.assertEqual(pt["player"]["nickname"], "ballik")
+            self.assertIn("/players/ballik/teams", pt["player"]["teams_url"])
+            self.assertEqual(len(pt["teams"]), 1)
+            self.assertEqual(pt["teams"][0]["name"], "Vasteras Esport")
+            self.assertEqual(pt["teams"][0]["members_count"], 3)
+
+            # 200 /api/team/roster
+            code_r, raw_r, _ = _dispatch_http("GET", "/api/team/roster?id=t-vasteras")
+            self.assertEqual(code_r, 200)
+            rd = json.loads(raw_r)
+            self.assertEqual(rd["name"], "Vasteras Esport")
+            self.assertEqual(rd["avg"], 3100)
+            self.assertEqual([p["name"] for p in rd["players"]], ["ballik", "rogue7400", "Gabzzzs"])
+
+        # Проверяем, что в HTML есть блок ручной проверки команд игрока и кнопка «Команды» в карточке
+        code_h, html_home, _ = _dispatch_http("GET", "/")
+        self.assertEqual(code_h, 200)
+        self.assertIn("pt-manual-nick", html_home)
+        self.assertIn("вкладка Teams по нику", html_home)
+        html_res = elo_app.result_html({
+            "title": "Test",
+            "date": "2026-12-18 19:00",
+            "found": 1,
+            "total": 1,
+            "unsure": 0,
+            "bench": 0,
+            "csv": "/tmp/test.csv",
+            "teams": [{
+                "name": "Västerås Esport",
+                "avg": 3398,
+                "elo_eff": 3398,
+                "matched_faceit_team": {"id": "t-vasteras", "name": "Vasteras Esport", "members": 7},
+                "players": [{
+                    "name": "ballik",
+                    "faceit_nick": "ballik",
+                    "faceit_id": "u-ballik",
+                    "elo": 3398,
+                    "level": 10,
+                    "verified": True,
+                    "how": "вкладка команд FACEIT: «Vasteras Esport»",
+                }],
+            }],
+        })
+        self.assertIn("togglePlayerTeams(this)", html_res)
+        self.assertIn("Vasteras Esport", html_res)
+
+
+class TestPlayerTeamsTabDiscovery(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.old_results = os.environ.get("CS_ELO_RESULTS")
+        self.old_cache = os.environ.get("CS_ELO_CACHE")
+        os.environ["CS_ELO_RESULTS"] = self.tmpdir.name
+        os.environ["CS_ELO_CACHE"] = os.path.join(self.tmpdir.name, "cache.sqlite")
+        elo_app.clear_all_caches()
+
+    def tearDown(self):
+        if elo_app._CACHE is not None:
+            elo_app._CACHE.close()
+            elo_app._CACHE = None
+            elo_app._CACHE_PATH = None
+        if self.old_results is None:
+            os.environ.pop("CS_ELO_RESULTS", None)
+        else:
+            os.environ["CS_ELO_RESULTS"] = self.old_results
+        if self.old_cache is None:
+            os.environ.pop("CS_ELO_CACHE", None)
+        else:
+            os.environ["CS_ELO_CACHE"] = self.old_cache
+        self.tmpdir.cleanup()
+
+    def test_diacritics_and_team_name_matching(self):
+        self.assertEqual(elo_app.norm_nick("Västerås Esport"), "vasterasesport")
+        self.assertEqual(elo_app.norm_nick("Þór"), "thor")
+        self.assertEqual(elo_app.norm_nick("Æsi"), "aesi")
+        self.assertEqual(elo_app.norm_nick("Ник_Йё"), "никйё")
+        self.assertEqual(elo_app._team_name_score("Västerås Esport", "Vasteras Esport", "VEF2"), 2)
+        self.assertEqual(elo_app._team_name_score("Þór", "THOR_", "THOR_"), 2)
+        self.assertEqual(elo_app._team_name_score("KUUSAMO.gg", "KUUSAMO", "KMOgg"), 2)
+        self.assertEqual(elo_app._team_name_score("INFURITY Gaming", "Infurity", "Infurity"), 2)
+        # Академия не должна получать сильное совпадение (2) с основой
+        self.assertLess(elo_app._team_name_score("Team Spirit", "Team Spirit Academy", "TSA"), 2)
+
+    def test_lookup_resolves_team_via_player_teams_tab_and_replaces_namesake(self):
+        # Сценарий Västerås Esport: нет ссылок Liquipedia, нет глобального результата поиска,
+        # у rogue есть случайный однофамилец (2010), а у ballik на вкладке Teams — Vasteras Esport с Gabzzzs и rogue7400!
+        users_by_nick = {
+            "ballik": {
+                "id": "id-ballik",
+                "nickname": "ballik",
+                "games": {"cs2": {"faceit_elo": 3398, "skill_level": 10}},
+                "friends": [],
+            },
+            "rogue": {
+                "id": "id-rogue-fake",
+                "nickname": "rogue",
+                "games": {"cs2": {"faceit_elo": 2010, "skill_level": 10}},
+                "friends": [],
+            },
+        }
+        users_by_id = {
+            "id-ballik": users_by_nick["ballik"],
+            "id-rogue-fake": users_by_nick["rogue"],
+            "id-gabzzzs": {
+                "id": "id-gabzzzs",
+                "nickname": "Gabzzzs",
+                "games": {"cs2": {"faceit_elo": 2806, "skill_level": 10}},
+                "friends": [],
+            },
+            "id-rogue7400": {
+                "id": "id-rogue7400",
+                "nickname": "rogue7400",
+                "games": {"cs2": {"faceit_elo": 3097, "skill_level": 10}},
+                "friends": [],
+            },
+        }
+        teams_by_user = {
+            "id-ballik": [{
+                "id": "t-vasteras",
+                "name": "Vasteras Esport",
+                "nickname": "VEF2",
+                "game": "cs2",
+                "members_ids": ["id-ballik", "id-gabzzzs", "id-rogue7400"],
+                "updated_at": "2026-12-06T13:23:11.566Z",
+            }],
+            "id-rogue-fake": [{
+                "id": "t-ukwa",
+                "name": "UKWA",
+                "nickname": "UKWA",
+                "game": "cs2",
+                "members_ids": ["id-rogue-fake", "id-other1", "id-other2"],
+                "updated_at": "2025-06-05T12:31:15.498Z",
+            }],
+        }
+
+        def fake_faceit_get(path, cache_ttl=None):
+            if path.startswith("/api/users/v1/nicknames/"):
+                nick = urllib.parse.unquote(path.split("/")[-1]).lower()
+                return users_by_nick.get(nick)
+            if path.startswith("/api/users/v1/users/"):
+                uid = urllib.parse.unquote(path.split("/")[-1])
+                return users_by_id.get(uid)
+            if path.startswith("/api/teams/v3/teams?"):
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+                uid = (qs.get("userId") or [""])[0]
+                return teams_by_user.get(uid, [])
+            if path.startswith("/api/searcher/v1/teams?"):
+                return []  # Глобальный поиск пустой — проверяем именно вкладку Teams игрока!
+            return None
+
+        teams = [{
+            "name": "Västerås Esport",
+            "players": [
+                {"name": "Gabzz", "page": None},
+                {"name": "rogue", "page": None},
+                {"name": "ballik", "page": None},
+            ],
+        }]
+        with mock.patch.object(elo_app, "faceit_get", side_effect=fake_faceit_get), \
+                mock.patch.object(elo_app, "faceit_key", return_value=""), \
+                mock.patch.object(elo_app, "lp_faceit_refs", return_value={}):
+            res = elo_app.lookup_teams(teams, "Epicbet Open 2", "text", log=lambda _: None, enrich=False)
+
+        t = res["teams"][0]
+        by_name = {p["name"]: p for p in t["players"]}
+        self.assertTrue(by_name["ballik"]["verified"])
+        self.assertEqual(by_name["ballik"]["elo"], 3398)
+        self.assertTrue(by_name["Gabzz"]["verified"])
+        self.assertEqual(by_name["Gabzz"]["faceit_nick"], "Gabzzzs")
+        self.assertEqual(by_name["Gabzz"]["elo"], 2806)
+        # Важно: случайный однофамилец rogue (2010) заменён на настоящего rogue7400 (3097)!
+        self.assertTrue(by_name["rogue"]["verified"])
+        self.assertEqual(by_name["rogue"]["faceit_nick"], "rogue7400")
+        self.assertEqual(by_name["rogue"]["elo"], 3097)
+        self.assertEqual(t["avg"], 3100)
+        self.assertEqual(t["matched_faceit_team"]["name"], "Vasteras Esport")
+
+    def test_lookup_confirms_shared_faceit_team_even_with_different_name_and_no_friends(self):
+        # Два игрока не в друзьях и название FACEIT-команды не совпадает с турнирным,
+        # но они состоят в одной общей CS2-команде на вкладке Teams — оба подтверждаются и находят 3-го!
+        users_by_nick = {
+            "alpha1": {"id": "u1", "nickname": "alpha1", "games": {"cs2": {"faceit_elo": 3000, "skill_level": 10}}, "friends": []},
+            "beta2": {"id": "u2", "nickname": "beta2", "games": {"cs2": {"faceit_elo": 3200, "skill_level": 10}}, "friends": []},
+        }
+        users_by_id = {
+            "u1": users_by_nick["alpha1"],
+            "u2": users_by_nick["beta2"],
+            "u3": {"id": "u3", "nickname": "gamma333", "games": {"cs2": {"faceit_elo": 3400, "skill_level": 10}}, "friends": []},
+        }
+        shared_team = {
+            "id": "t-mix",
+            "name": "SuperSecretMix",
+            "nickname": "SSM",
+            "game": "cs2",
+            "members_ids": ["u1", "u2", "u3"],
+            "updated_at": "2026-12-10T10:00:00Z",
+        }
+
+        def fake_faceit_get(path, cache_ttl=None):
+            if path.startswith("/api/users/v1/nicknames/"):
+                nick = urllib.parse.unquote(path.split("/")[-1]).lower()
+                return users_by_nick.get(nick)
+            if path.startswith("/api/users/v1/users/"):
+                return users_by_id.get(path.split("/")[-1])
+            if path.startswith("/api/teams/v3/teams?"):
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+                uid = (qs.get("userId") or [""])[0]
+                return [shared_team] if uid in ("u1", "u2", "u3") else []
+            return []
+
+        teams = [{
+            "name": "Sponsor Cup Roster",
+            "players": [
+                {"name": "alpha1", "page": None},
+                {"name": "beta2", "page": None},
+                {"name": "gamma3", "page": None},
+            ],
+        }]
+        with mock.patch.object(elo_app, "faceit_get", side_effect=fake_faceit_get), \
+                mock.patch.object(elo_app, "faceit_key", return_value=""), \
+                mock.patch.object(elo_app, "lp_faceit_refs", return_value={}):
+            res = elo_app.lookup_teams(teams, "Mix Cup", "text", log=lambda _: None, enrich=False)
+
+        t = res["teams"][0]
+        self.assertEqual(t["avg"], 3200)
+        self.assertEqual(res["found"], 3)
+        by_name = {p["name"]: p for p in t["players"]}
+        self.assertEqual(by_name["gamma3"]["faceit_nick"], "gamma333")
+        self.assertTrue(by_name["gamma3"]["verified"])
+
+    def test_faceit_team_search_falls_back_for_diacritics_and_gg_suffix(self):
+        queries = []
+
+        def fake_faceit_get(path, cache_ttl=None):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+            q = (qs.get("query") or [""])[0]
+            queries.append(q)
+            if q.lower() == "vasteras esport":
+                return [{
+                    "id": "t-v",
+                    "name": "Vasteras Esport",
+                    "nickname": "VEF2",
+                    "game": "cs2",
+                    "members": [{"id": f"m{i}"} for i in range(5)],
+                }]
+            return []
+
+        with mock.patch.object(elo_app, "faceit_get", side_effect=fake_faceit_get):
+            res = elo_app.faceit_team_search("Västerås Esport")
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["name"], "Vasteras Esport")
+            self.assertEqual(queries, ["Västerås Esport", "vasteras esport"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,7 +31,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip pyinstaller
-          pyinstaller --onefile --console --name CS-Elo --add-data "app/demo_tournament.json;." app/elo_app.py
+          pyinstaller --onefile --console --name CS-Elo --paths app --hidden-import cache_store --hidden-import faceit_stats --hidden-import hltv_data --hidden-import betting_model --hidden-import journal --add-data "app/demo_tournament.json;." app/elo_app.py
           Get-Item dist/CS-Elo.exe | Format-List Name, Length
 
       - name: Проверка 1 — тестовые данные (demo)

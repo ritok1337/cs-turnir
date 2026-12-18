@@ -6,11 +6,19 @@
 	<dict>
 		<key>Resources/Assets.car</key>
 		<data>
-		OII6VSiIlzCgEuyYAh8BDOhjOZE=
+		/m5QFBoYBxusqWmIF5lREKnJPH0=
 		</data>
 		<key>Resources/Scripts/main.scpt</key>
 		<data>
 		Hrf5OwJmHSE+3pofOK4rUDzVZrg=
+		</data>
+		<key>Resources/app/betting_model.py</key>
+		<data>
+		Wi8eavBE7gMW9WsmIZHCyhO0ZEk=
+		</data>
+		<key>Resources/app/cache_store.py</key>
+		<data>
+		cBZr26CCXBHqohJXtMYl0/B9/rs=
 		</data>
 		<key>Resources/app/demo_tournament.json</key>
 		<data>
@@ -18,7 +26,19 @@
 		</data>
 		<key>Resources/app/elo_app.py</key>
 		<data>
-		pwjXc/Xo/xGHFoKrZRxze9gbVTc=
+		vnei9kFudOCKZmKbAOYoK2kG9w4=
+		</data>
+		<key>Resources/app/faceit_stats.py</key>
+		<data>
+		9y/Jdusc/mqi9zczEdvVJ3IyxpU=
+		</data>
+		<key>Resources/app/hltv_data.py</key>
+		<data>
+		6HYgxS1JqSKNUk3/j7zYZq3YHkY=
+		</data>
+		<key>Resources/app/journal.py</key>
+		<data>
+		0b2Gcp3O0MtKRMXWlY4pBWA2OX8=
 		</data>
 		<key>Resources/applet.icns</key>
 		<data>
@@ -26,7 +46,7 @@
 		</data>
 		<key>Resources/applet.rsrc</key>
 		<data>
-		UAiInpa6eLz++vWV5Y3xkGTyxlM=
+		ar5xmDs9mPpaINVXiVlVqUCB8ao=
 		</data>
 	</dict>
 	<key>files2</key>
@@ -35,11 +55,11 @@
 		<dict>
 			<key>hash</key>
 			<data>
-			OII6VSiIlzCgEuyYAh8BDOhjOZE=
+			/m5QFBoYBxusqWmIF5lREKnJPH0=
 			</data>
 			<key>hash2</key>
 			<data>
-			Rpn0xOzw5hIlzilJOWf2MXLppK/3HeT4Aw1ScEqI+Z4=
+			9b3lZR542sNAzn5DUZzCKq2VNiZggsC813cgH5gvtnU=
 			</data>
 		</dict>
 		<key>Resources/Scripts/main.scpt</key>
@@ -51,6 +71,28 @@
 			<key>hash2</key>
 			<data>
 			uueoqRn5+dx4MmI76xaiefl3hDb2zzQ61yu1HycGxGA=
+			</data>
+		</dict>
+		<key>Resources/app/betting_model.py</key>
+		<dict>
+			<key>hash</key>
+			<data>
+			Wi8eavBE7gMW9WsmIZHCyhO0ZEk=
+			</data>
+			<key>hash2</key>
+			<data>
+			USAquKwMDdioa9xBDrEQE5ZauMo+OHzyhb6tI3pKA8o=
+			</data>
+		</dict>
+		<key>Resources/app/cache_store.py</key>
+		<dict>
+			<key>hash</key>
+			<data>
+			cBZr26CCXBHqohJXtMYl0/B9/rs=
+			</data>
+			<key>hash2</key>
+			<data>
+			aObjq3KXFuj/FYLsrI7NOh1evpbzhBlTl61n9H/TNmU=
 			</data>
 		</dict>
 		<key>Resources/app/demo_tournament.json</key>
@@ -68,11 +110,44 @@
 		<dict>
 			<key>hash</key>
 			<data>
-			pwjXc/Xo/xGHFoKrZRxze9gbVTc=
+			vnei9kFudOCKZmKbAOYoK2kG9w4=
 			</data>
 			<key>hash2</key>
 			<data>
-			bvKwVIEXSQZDE+W22SKUXRjPKKFlSZeStBYom6Faljg=
+			OMX3nU9UhZt++1g7MBKIIelS7/SYdCpn2PGB/a/7dDY=
+			</data>
+		</dict>
+		<key>Resources/app/faceit_stats.py</key>
+		<dict>
+			<key>hash</key>
+			<data>
+			9y/Jdusc/mqi9zczEdvVJ3IyxpU=
+			</data>
+			<key>hash2</key>
+			<data>
+			3H0EVH3IYYuAOuUd6Zff80rY2nsV1iOR8tiaAmSyW0U=
+			</data>
+		</dict>
+		<key>Resources/app/hltv_data.py</key>
+		<dict>
+			<key>hash</key>
+			<data>
+			6HYgxS1JqSKNUk3/j7zYZq3YHkY=
+			</data>
+			<key>hash2</key>
+			<data>
+			P2PIh3VHfT4Qw+FWZd+Ps31EG6/Zfv2zlMvMndxNHeM=
+			</data>
+		</dict>
+		<key>Resources/app/journal.py</key>
+		<dict>
+			<key>hash</key>
+			<data>
+			0b2Gcp3O0MtKRMXWlY4pBWA2OX8=
+			</data>
+			<key>hash2</key>
+			<data>
+			hV/m/IdBDJjxHmOIugXv0uAI/Dje99hhKtvzQ3RV6kg=
 			</data>
 		</dict>
 		<key>Resources/applet.icns</key>
@@ -90,11 +165,11 @@
 		<dict>
 			<key>hash</key>
 			<data>
-			UAiInpa6eLz++vWV5Y3xkGTyxlM=
+			ar5xmDs9mPpaINVXiVlVqUCB8ao=
 			</data>
 			<key>hash2</key>
 			<data>
-			mW8W0g/mm4HneQO9OaxltXW+xyef55BVGPMICCe40bs=
+			NV2dNLwgykV7aWfTBywUILBA9Lidl7F51PrkQw77SbM=
 			</data>
 		</dict>
 	</dict>

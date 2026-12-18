@@ -25,6 +25,6 @@ EOF
 rm -rf "$APP"
 osacompile -o "$APP" "$SRC"
 mkdir -p "$APP/Contents/Resources/app"
-cp app/elo_app.py app/demo_tournament.json "$APP/Contents/Resources/app/"
+cp app/*.py app/demo_tournament.json "$APP/Contents/Resources/app/"
 codesign --force --sign - "$APP" 2>/dev/null
 echo "Собрано: $APP"
